@@ -354,6 +354,26 @@ def _predicates_in(sparql: str) -> list:
     return sorted(found)
 
 
+def _format_attempt_history(attempt_log: list) -> str:
+    """Describe earlier failed attempts so the Query Builder can avoid repeating them."""
+    failed = [a for a in attempt_log if a.get("validator_action") != "pass"]
+    if not failed:
+        return ""
+    lines = ["PREVIOUS FAILED ATTEMPTS FOR THIS QUESTION (do NOT repeat them):"]
+    for a in failed:
+        properties = ", ".join(a.get("generated_predicates") or []) or "none"
+        if a.get("error"):
+            outcome = f"error: {a['error']}"
+        else:
+            outcome = f"{a.get('rows')} rows"
+        lines.append(f"- Attempt {a.get('attempt')}: properties [{properties}] -> {outcome}")
+    lines.append(
+        "These attempts did not answer the question. You MUST NOT reuse the same set of "
+        "properties. Choose different properties or a different query structure."
+    )
+    return "\n".join(lines)
+
+
 # ─── LangGraph State ─────────────────────────────────────────────────────────
 
 class KGQAState(TypedDict):
@@ -585,6 +605,10 @@ def query_builder_node(state: KGQAState, client, model: Optional[str] = None) ->
     )
     if probe_context:
         user_content += probe_context + "\n"
+    if os.getenv("ENABLE_ATTEMPT_HISTORY") == "1":
+        history = _format_attempt_history(state.get("attempt_log") or [])
+        if history:
+            user_content += history + "\n"
     user_content += "Output ONLY the SPARQL query."
 
     messages = [
