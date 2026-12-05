@@ -249,8 +249,8 @@ SELECT DISTINCT ?uri WHERE {
 
 def _get_llm_client():
     return OpenAI(
-        api_key=os.getenv("OPENROUTER_API_KEY"),
-        base_url="https://openrouter.ai/api/v1",
+        api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY"),
+        base_url=os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
     )
 
 
@@ -288,10 +288,14 @@ Reply with ONLY the number (1, 2, 3, etc.) and nothing else."""
 
 def _chat(client, messages, model=None, max_tokens=None):
     model = model or DEFAULT_MODEL
+    extra_body=None
+    if os.getenv("LLM_DISABLE_THINKING")=="1":
+        extra_body= {"chat_template_kwargs":{"enable_thinking":False}}
     for attempt in range(3):
         response = client.chat.completions.create(
             model=model, messages=messages, temperature=0,
-            max_tokens=max_tokens or MAX_OUTPUT_TOKENS
+            max_tokens=max_tokens or MAX_OUTPUT_TOKENS,
+            extra_body=extra_body,
         )
         content = response.choices[0].message.content
         if content is not None:
@@ -333,6 +337,21 @@ def _extract_sparql(text):
     if sparql_lines:
         return "\n".join(sparql_lines).strip()
     return text.strip()
+
+
+def _predicates_in(sparql: str) -> list:
+    """Return the sorted, de-duplicated dbo:/dbp: properties used in a SPARQL query.
+
+    Full URIs and prefixed names are normalised to 'dbo:name' / 'dbp:name'.
+    Only lowerCamelCase names are kept, so classes like dbo:City are ignored.
+    """
+    found = set()  # a set drops duplicates automatically
+    for m in re.finditer(r"<http://dbpedia\.org/(ontology|property)/([a-z][A-Za-z0-9_]*)>", sparql):
+        namespace = "dbo" if m.group(1) == "ontology" else "dbp"
+        found.add(f"{namespace}:{m.group(2)}")
+    for m in re.finditer(r"\b(dbo|dbp):([a-z][A-Za-z0-9_]*)", sparql):
+        found.add(f"{m.group(1)}:{m.group(2)}")
+    return sorted(found)
 
 
 # ─── LangGraph State ─────────────────────────────────────────────────────────
@@ -377,6 +396,7 @@ class KGQAState(TypedDict):
     probe_results:       dict   # {subject: {concept: [(uri, value)]}}
     probe_context:       str    # formatted probe context for QB retry
     num_hops:            int    # number of relationship hops (1=single, 2+=multi-hop)
+    attempt_log:         list   # Experiment 1: one entry per executed query attempt
 
 
 # ─── Standalone Node Functions ────────────────────────────────────────────────
@@ -591,11 +611,25 @@ def query_executor_node(state: KGQAState, client, model: Optional[str] = None) -
 
     out = _query_executor.run(sparql)
 
+    # Experiment 1: record this attempt so we can check later whether retries repeat themselves
+    result = out["result"]
+    attempt_log = list(state.get("attempt_log") or [])
+    attempt_log.append({
+        "attempt":              state.get("validator_attempts", 0) + 1,
+        "generated_predicates": _predicates_in(sparql),
+        "executed_sparql":      out["sparql"],
+        "fallback":             out["fallback"],
+        "result_type":          result.get("type"),
+        "rows":                 result.get("total") if result.get("type") == "select" else None,
+        "error":                result.get("message", "")[:120] if result.get("type") == "error" else None,
+    })
+
     return {
         "sparql_final":  out["sparql"],
         "exec_result":   out["result"],
         "exec_attempts": prev_attempts + out["attempts"],
         "exec_fallback": out["fallback"],
+        "attempt_log":   attempt_log,
     }
 
 
@@ -609,7 +643,18 @@ def validator_node(state: KGQAState) -> dict:
     Returns partial state update.
     """
     print(f"\n[VALIDATOR] Checking result...")
-    return _validator.validate(state)
+    new_state = _validator.validate(state)
+
+    # Experiment 1: attach the validator's decision to the attempt it just judged
+    attempt_log = list(new_state.get("attempt_log") or [])
+    if attempt_log:
+        attempt_log[-1] = {
+            **attempt_log[-1],
+            "validator_action": new_state.get("validator_action"),
+            "validator_reason": new_state.get("validator_reason"),
+        }
+    new_state["attempt_log"] = attempt_log
+    return new_state
 
 
 # ─── Formatting helpers (module-level for use by node functions) ──────────────

@@ -36,7 +36,7 @@ GOLD_CACHE_DB26 = DATA_DIR / "db26_gold_final.json"
 GOLD_CACHE_DB25 = DATA_DIR / "db25_gold_final.json"
 
 # ─── Constants ────────────────────────────────────────────────────────────────
-JUDGE_MODEL = "anthropic/claude-sonnet-4.6"
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", "anthropic/claude-sonnet-4.6")
 ENDPOINT    = "http://research.liberai.org:7878/sparql"
 
 # ─── Gold cache ───────────────────────────────────────────────────────────────
@@ -91,8 +91,8 @@ def _load_gold_cache_db25() -> dict:
 # ─── LLM client ───────────────────────────────────────────────────────────────
 def _get_judge_client():
     return OpenAI(
-        api_key=os.getenv("OPENROUTER_API_KEY"),
-        base_url="https://openrouter.ai/api/v1",
+        api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENROUTER_API_KEY"),
+        base_url=os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
     )
 
 
@@ -282,12 +282,27 @@ def _prf(gen: dict, exp: dict) -> tuple:
     return 0.0, 0.0, 0.0
 
 
+def _count_repeats(attempt_log: list) -> int:
+    """Count attempts that reused exactly the same properties as an earlier attempt
+    which the validator had already rejected."""
+    rejected = []
+    repeats = 0
+    for attempt in attempt_log:
+        predicates = tuple(attempt.get("generated_predicates", []))
+        if predicates and predicates in rejected:
+            repeats += 1
+        if attempt.get("validator_action") in ("retry_query_builder", "give_up"):
+            rejected.append(predicates)
+    return repeats
+
+
 # ─── Main evaluation function ─────────────────────────────────────────────────
 def evaluate_pipeline(
     n:         int = 10,
     model:     str = "qwen/qwen3.5-122b-a10b",
     start:     int = 0,
     benchmark: str = "db26",
+    only_ids:  set = None,
 ) -> dict:
     """Run the full pipeline on n questions and compute P/R/F1."""
     from src.agent import KGQAAgent, build_graph
@@ -299,7 +314,12 @@ def evaluate_pipeline(
         redis_el = None
 
     graph        = build_graph(redis_el=redis_el, model=model)
-    questions    = load_benchmark(benchmark)[start:start + n]
+    all_questions = load_benchmark(benchmark)
+    if only_ids:
+        questions = [q for q in all_questions if str(q["id"]) in only_ids]
+        n = len(questions)
+    else:
+        questions = all_questions[start:start + n]
     judge_client = _get_judge_client()
 
     results            = []
@@ -340,6 +360,7 @@ def evaluate_pipeline(
             val_attempts     = state.get("validator_attempts", 0)
             val_action       = state.get("validator_action", "")
             val_reason       = state.get("validator_reason", "")
+            attempt_log      = state.get("attempt_log") or []
 
             print(f"\n{'='*60}")
             print(f"[PIPELINE COMPLETE]")
@@ -425,6 +446,8 @@ def evaluate_pipeline(
             "validator_attempts": val_attempts,
             "validator_action":   val_action,
             "validator_reason":   val_reason,
+            "attempt_log":        attempt_log,
+            "repeated_attempts":  _count_repeats(attempt_log),
             "sparql_match":       sparql_match,
             "result_set_match":   rs_match,
             "precision":          precision,
@@ -473,6 +496,8 @@ def evaluate_pipeline(
     print(f"  Mode steps:        {mode_steps}")
     print(f"  Exec fallbacks:    {fallback_counts}")
     print(f"  Validator actions: {val_action_counts}")
+    repeat_qids = [r["question_id"] for r in results if r.get("repeated_attempts", 0) > 0]
+    print(f"  Questions with repeated failed attempts: {len(repeat_qids)}/{total} {repeat_qids}")
     print(f"{'='*70}")
 
     # ── Save ──────────────────────────────────────────────────────────────────
@@ -514,4 +539,5 @@ if __name__ == "__main__":
     model     = sys.argv[2]      if len(sys.argv) > 2 else "qwen/qwen3.5-122b-a10b"
     start     = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     benchmark = sys.argv[4]      if len(sys.argv) > 4 else "db26"
-    evaluate_pipeline(n=n, model=model, start=start, benchmark=benchmark)
+    only_ids  = set(sys.argv[5].split(",")) if len(sys.argv) > 5 else None
+    evaluate_pipeline(n=n, model=model, start=start, benchmark=benchmark, only_ids=only_ids)
