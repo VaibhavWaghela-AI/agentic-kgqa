@@ -386,6 +386,63 @@ def _rejected_predicate_sets(attempt_log: list) -> set:
     }
 
 
+MAX_FALLBACK_CLASSES = 3
+MAX_FALLBACK_ROWS = 1000
+RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label"
+
+
+def _resources_with_label(label: str) -> list:
+    """DBpedia resources whose English label is exactly `label`."""
+    label = label.replace('"', "")
+    query = (
+        f'SELECT DISTINCT ?e WHERE {{ ?e <{RDFS_LABEL}> "{label}"@en . '
+        'FILTER(STRSTARTS(STR(?e), "http://dbpedia.org/resource/")) }'
+    )
+    result = _query_executor.run(query)["result"]
+    return [row["e"] for row in result.get("rows", []) if "e" in row]
+
+
+def _role_entities(concepts: list, entity_uris: list) -> list:
+    """For 'X of Y' questions, find entities such as 'Prime Minister of the United Kingdom'."""
+    found = []
+    for concept in concepts:
+        for uri in entity_uris:
+            name = uri.rsplit("/", 1)[-1].replace("_", " ")
+            for label in (f"{concept.title()} of the {name}", f"{concept.title()} of {name}"):
+                for resource in _resources_with_label(label):
+                    if resource not in found:
+                        found.append(resource)
+    return found
+
+
+def _class_fallback(state: dict):
+    """Fix 3: before giving up, try 'things of class C linked to the question's entities'.
+
+    Returns (sparql, result) for the first query with 1..MAX_FALLBACK_ROWS rows, or None.
+    """
+    if state.get("aggregator", "NONE") != "NONE":
+        return None
+    entities = [c[0]["uri"] for c in (state.get("linked_entities") or {}).values() if c]
+    if not entities:
+        return None
+    classes = sorted(
+        (r for results in (state.get("ontology_terms") or {}).values() for r in results
+         if r["uri"].rsplit("/", 1)[-1][:1].isupper()),
+        key=lambda r: -r.get("score", 0),
+    )
+    class_uris = list(dict.fromkeys(r["uri"] for r in classes))[:MAX_FALLBACK_CLASSES]
+    role_entities = _role_entities(state.get("concepts") or [], entities)
+    entity_sets = [[e] for e in role_entities] + [entities]
+    for cls in class_uris:
+        for entity_set in entity_sets:
+            links = " ".join(f"?uri ?p{i} <{e}> ." for i, e in enumerate(entity_set))
+            sparql = f"SELECT DISTINCT ?uri WHERE {{ ?uri a <{cls}> . {links} }}"
+            result = _query_executor.run(sparql)["result"]
+            if result.get("type") == "select" and 0 < result.get("total", 0) <= MAX_FALLBACK_ROWS:
+                return sparql, result
+    return None
+
+
 # ─── LangGraph State ─────────────────────────────────────────────────────────
 
 class KGQAState(TypedDict):
@@ -708,6 +765,31 @@ def validator_node(state: KGQAState) -> dict:
             "validator_reason": new_state.get("validator_reason"),
         }
     new_state["attempt_log"] = attempt_log
+
+    # Fix 3: class-based fallback instead of giving up
+    if os.getenv("ENABLE_CLASS_FALLBACK") == "1" and new_state.get("validator_action") == "give_up":
+        fallback = _class_fallback(new_state)
+        if fallback:
+            sparql, result = fallback
+            print(f"[CLASS FALLBACK] Found {result['total']} rows with:\n{sparql}")
+            attempt_log.append({
+                "attempt":              len(attempt_log) + 1,
+                "generated_predicates": [],
+                "executed_sparql":      sparql,
+                "fallback":             "class_fallback",
+                "result_type":          "select",
+                "rows":                 result["total"],
+                "error":                None,
+                "validator_action":     "pass",
+                "validator_reason":     "class fallback",
+            })
+            new_state.update({
+                "sparql_final":     sparql,
+                "exec_result":      result,
+                "validator_action": "pass",
+                "validator_reason": "class fallback",
+                "attempt_log":      attempt_log,
+            })
     return new_state
 
 
