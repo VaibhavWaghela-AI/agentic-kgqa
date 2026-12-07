@@ -374,6 +374,18 @@ def _format_attempt_history(attempt_log: list) -> str:
     return "\n".join(lines)
 
 
+MAX_GUARD_REGENERATIONS = 2
+
+
+def _rejected_predicate_sets(attempt_log: list) -> set:
+    """Property sets from earlier attempts that the validator did not accept."""
+    return {
+        tuple(a.get("generated_predicates") or [])
+        for a in attempt_log
+        if a.get("validator_action") != "pass" and a.get("generated_predicates")
+    }
+
+
 # ─── LangGraph State ─────────────────────────────────────────────────────────
 
 class KGQAState(TypedDict):
@@ -617,6 +629,24 @@ def query_builder_node(state: KGQAState, client, model: Optional[str] = None) ->
     ]
     response = _chat(client, messages, model=model)
     sparql = _extract_sparql(response)
+
+    # Fix 2: loop guard. Block a query whose property set already failed, and ask again
+    if os.getenv("ENABLE_LOOP_GUARD") == "1":
+        rejected = _rejected_predicate_sets(state.get("attempt_log") or [])
+        for _ in range(MAX_GUARD_REGENERATIONS):
+            predicates = tuple(_predicates_in(sparql))
+            if not predicates or predicates not in rejected:
+                break
+            print(f"[LOOP GUARD] Blocked repeat of {list(predicates)}; regenerating...")
+            messages = messages + [
+                {"role": "assistant", "content": sparql},
+                {"role": "user", "content": (
+                    f"BLOCKED: this query uses exactly the properties {list(predicates)}, "
+                    "which already returned no usable result for this question. Write a NEW "
+                    "query that uses a different set of properties. Output ONLY the SPARQL query."
+                )},
+            ]
+            sparql = _extract_sparql(_chat(client, messages, model=model))
 
     print(f"[QUERY BUILDER] Generated:\n{sparql[:200]}...")
 
